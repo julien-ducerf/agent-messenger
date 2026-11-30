@@ -73,7 +73,7 @@ class Auth:
         if scheme.lower() != "bearer" or not token:
             return None
         if self.config.proxy_oauth is not None:
-            return await self.proxy_principal(headers, token)
+            return await self.proxy_principal(scope, headers, token)
         for subject, expected in self.config.local_tokens.items():
             if subject in self.principals and hmac.compare_digest(
                 token.encode("latin-1"), expected.encode()
@@ -81,7 +81,7 @@ class Auth:
                 return subject
         return None
 
-    async def proxy_principal(self, headers, token):
+    async def proxy_principal(self, scope, headers, token):
         proxy = self.config.proxy_oauth
         channel = single_header(headers, PROXY_CHANNEL_HEADER).encode("latin-1")
         if not hmac.compare_digest(channel, proxy.channel_key):
@@ -125,8 +125,11 @@ class Auth:
         ):
             return None
         # The proxy exposes the OAuth client ID through introspection.
-        # Use mcp-auth-proxy v2.10.3 or later (v2.11.0 validated).
-        return self.oauth_principals.get((result["client_id"], claims["sub"]))
+        # Retain only this verified, non-secret identifier for request audit logs.
+        principal = self.oauth_principals.get((result["client_id"], claims["sub"]))
+        if principal is not None:
+            scope.setdefault("state", {})["agent_messenger_client_id"] = result["client_id"]
+        return principal
 
     def admin(self, scope):
         if not loopback(scope) or not self.config.admin_password:

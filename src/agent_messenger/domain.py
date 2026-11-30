@@ -321,8 +321,81 @@ class Messenger:
             self.save_receipt(db, principal, idempotency_key, digest, result, expires)
         return result
 
-    @staticmethod
-    def enqueue(db, recipient, event_id, now):
+    def _event_cursor(self, principal, address, position, now, floor):
+        scope = ["inbox", principal, address]
+        return self.cursors.encode(
+            [1, scope, now, "feed", position, position, floor]
+        )
+
+    def _ensure_inbox_available(
+        self, db, principal, agent, address, sub_id, now, mode_transition=False
+    ):
+        """Keep at most one durable wake per inbox/subscription transactionally."""
+        handled = self.position(db, principal)
+        pending = db.execute(
+            """SELECT id FROM inbox_events WHERE recipient_agent_id=? AND id>? AND expires_at>?
+               ORDER BY id LIMIT 1""",
+            (agent, handled, now),
+        ).fetchone()
+        existing = db.execute(
+            """SELECT o.*,s.event_name,s.subscription_replays FROM outbox o JOIN outbox_event_state s ON s.outbox_id=o.id
+               WHERE o.destination_id=? AND o.kind='mcp_event' AND s.event_name='inbox.available'
+               ORDER BY o.id DESC LIMIT 1""",
+            (sub_id,),
+        ).fetchone()
+        if pending is None:
+            return
+        if existing and existing["event_id"] > handled:
+            if existing["state"] in {"queued", "retrying", "wake_accepted"}:
+                return
+            if existing["state"] == "attention" and existing["error_code"] in {
+                "subscription_replaced",
+                "subscription_unavailable",
+            }:
+                if not mode_transition and existing["subscription_replays"] >= 1:
+                    db.execute(
+                        "UPDATE outbox SET error_code='subscription_replay_limit' WHERE id=?",
+                        (existing["id"],),
+                    )
+                    return
+                cursor = self._event_cursor(
+                    principal, address, handled, now, self.floor(db, agent, now)
+                )
+                db.execute(
+                    """UPDATE outbox SET notification_id=?,state='queued',attempts=0,
+                       due_at=?,last_attempt_at=NULL,accepted_at=NULL,http_status=NULL,
+                       error_code=NULL,notification_time=NULL WHERE id=?""",
+                    (identifier("evt_"), now, existing["id"]),
+                )
+                db.execute(
+                    """UPDATE outbox_event_state SET event_cursor=?,subscription_replays=?,
+                       unacked_recoveries=0 WHERE outbox_id=?""",
+                    (cursor, 0 if mode_transition else 1, existing["id"]),
+                )
+                return
+            return
+        if existing and existing["state"] in {"queued", "retrying"}:
+            db.execute(
+                "UPDATE outbox SET state='attention',error_code='superseded_by_ack' WHERE id=?",
+                (existing["id"],),
+            )
+        # Preserve the accepted/failed row as an audit record. A new post-ack
+        # range receives its own stable event ID and bounded retry counters.
+        cursor = self._event_cursor(
+            principal, address, handled, now, self.floor(db, agent, now)
+        )
+        outbox_id = db.execute(
+            """INSERT INTO outbox(event_id,recipient_agent_id,destination_id,kind,
+               notification_id,state,due_at) VALUES (?,?,?,'mcp_event',?,'queued',?)""",
+            (pending["id"], agent, sub_id, identifier("evt_"), now),
+        ).lastrowid
+        db.execute(
+            """INSERT INTO outbox_event_state(outbox_id,event_name,event_cursor,subscription_replays,unacked_recoveries)
+               VALUES (?,'inbox.available',?,0,0)""",
+            (outbox_id, cursor),
+        )
+
+    def enqueue(self, db, recipient, event_id, now):
         agent = recipient["id"]
         if recipient["mode"] == "webhook":
             destination = db.execute(
@@ -332,39 +405,64 @@ class Messenger:
                 (agent, "queued" if destination and destination[0] else "attention")
             ]
         else:
-            targets = [
-                (row[0], "queued")
-                for row in db.execute(
-                    """
-                SELECT s.id FROM event_subscriptions s JOIN principals p ON p.id=s.principal_id
-                WHERE s.agent_id=? AND s.active=1 AND s.expires_at>? AND p.active=1 AND p.agent_id=s.agent_id
-            """,
-                    (agent, now),
-                )
-            ]
+            targets = db.execute(
+                """SELECT s.id,s.principal_id,t.event_name FROM event_subscriptions s
+                   JOIN principals p ON p.id=s.principal_id
+                   JOIN event_subscription_types t ON t.subscription_id=s.id
+                   WHERE s.agent_id=? AND s.active=1 AND s.expires_at>? AND p.active=1
+                     AND p.agent_id=s.agent_id""",
+                (agent, now),
+            ).fetchall()
+            for target in targets:
+                if target["event_name"] == "inbox.available":
+                    self._ensure_inbox_available(
+                        db,
+                        target["principal_id"],
+                        agent,
+                        recipient["address"],
+                        target["id"],
+                        now,
+                    )
+                else:
+                    outbox_id = db.execute(
+                        """INSERT OR IGNORE INTO outbox(event_id,recipient_agent_id,destination_id,
+                           kind,notification_id,state,due_at) VALUES (?,?,?,'mcp_event',?,'queued',?)""",
+                        (event_id, agent, target["id"], identifier("evt_"), now),
+                    ).lastrowid
+                    if outbox_id:
+                        db.execute(
+                            """INSERT OR IGNORE INTO outbox_event_state(outbox_id,event_name,
+                               event_cursor,subscription_replays,unacked_recoveries)
+                               VALUES (?,'message.created',NULL,0,0)""",
+                            (outbox_id,),
+                        )
             if not targets:
-                targets = [(agent, "attention")]
+                outbox_id = db.execute(
+                    """INSERT INTO outbox(event_id,recipient_agent_id,destination_id,kind,
+                       notification_id,state,due_at,error_code) VALUES (?,?,?,'mcp_event',
+                       ?,'attention',?,'subscription_unavailable')""",
+                    (event_id, agent, agent, identifier("evt_"), now),
+                ).lastrowid
+                db.execute(
+                    """INSERT INTO outbox_event_state(outbox_id,event_name,event_cursor,
+                       subscription_replays,unacked_recoveries)
+                       VALUES (?,'message.created',NULL,0,0)""",
+                    (outbox_id,),
+                )
+            return
         db.executemany(
-            """
-            INSERT INTO outbox(event_id,recipient_agent_id,destination_id,kind,notification_id,state,due_at,error_code)
-            VALUES (?,?,?,?,?,?,?,?)
-        """,
+            """INSERT INTO outbox(event_id,recipient_agent_id,destination_id,kind,
+               notification_id,state,due_at,error_code) VALUES (?,?,?,?,?,?,?,?)""",
             [
                 (
                     event_id,
                     agent,
                     target,
                     recipient["mode"],
-                    identifier("wake_" if recipient["mode"] == "webhook" else "evt_"),
+                    identifier("wake_"),
                     state,
                     now,
-                    (
-                        "subscription_unavailable"
-                        if recipient["mode"] == "mcp_event"
-                        else "destination_unavailable"
-                    )
-                    if state == "attention"
-                    else None,
+                    "destination_unavailable" if state == "attention" else None,
                 )
                 for target, state in targets
             ],
@@ -398,8 +496,12 @@ class Messenger:
             [(principal, now, agent, message) for message in messages],
         )
 
-    def check_messages(self, principal, as_address, cursor=None, wait_seconds=0):
+    def check_messages(
+        self, principal, as_address, cursor=None, wait_seconds=0, acknowledge_previous=True
+    ):
         if type(wait_seconds) is not int or not 0 <= wait_seconds <= 25:
+            raise DomainError("invalid_arguments")
+        if type(acknowledge_previous) is not bool:
             raise DomainError("invalid_arguments")
         scope = ["inbox", principal, as_address]
         with self.storage.transaction() as db:
@@ -462,14 +564,8 @@ class Messenger:
                 }
             else:
                 # Every active event up to a server-issued feed cursor was delivered in order.
-                if position > handled:
-                    db.execute(
-                        """
-                        INSERT INTO inbox_positions VALUES (?,?) ON CONFLICT(principal_id) DO UPDATE SET
-                        handled_through=max(handled_through,excluded.handled_through)
-                    """,
-                        (principal, position),
-                    )
+                if acknowledge_previous and position > handled:
+                    self._acknowledge(db, principal, agent, as_address, position, now)
                 rows = db.execute(
                     """
                     SELECT e.id AS event_seq,m.thread_id,m.id AS message_id,m.seq,a.address AS from_address,
@@ -510,6 +606,40 @@ class Messenger:
                 [1, scope, now, next_phase, position, baseline, floor_seen]
             )
             return {"phase": phase, "next_cursor": token, **result}
+
+    def _acknowledge(self, db, principal, agent, address, position, now):
+        db.execute(
+            """INSERT INTO inbox_positions VALUES (?,?) ON CONFLICT(principal_id) DO UPDATE SET
+               handled_through=max(handled_through,excluded.handled_through)""",
+            (principal, position),
+        )
+        for row in db.execute(
+            """SELECT s.id FROM event_subscriptions s JOIN event_subscription_types t
+               ON t.subscription_id=s.id WHERE s.principal_id=? AND s.agent_id=?
+                 AND t.event_name='inbox.available' AND s.active=1 AND s.expires_at>?""",
+            (principal, agent, now),
+        ).fetchall():
+            self._ensure_inbox_available(
+                db, principal, agent, address, row["id"], now
+            )
+
+    def ack_messages(self, principal, as_address, cursor):
+        scope = ["inbox", principal, as_address]
+        with self.storage.transaction() as db:
+            now = self.clock()
+            actor = self.actor(db, principal, as_address)
+            phase, position, _baseline, floor_seen = self.cursors.decode(
+                cursor, scope, now
+            )
+            if phase != "feed":
+                raise DomainError("invalid_cursor", catch_up="check_messages")
+            floor = self.floor(db, actor["id"], now)
+            if floor > max(floor_seen, position):
+                raise DomainError("invalid_cursor", catch_up="check_messages")
+            self._acknowledge(db, principal, actor["id"], as_address, position, now)
+            return {
+                "acknowledged_through_event_seq": self.position(db, principal),
+            }
 
     def read_thread(self, principal, as_address, thread_id, cursor=None, seq=None):
         if seq is not None and (

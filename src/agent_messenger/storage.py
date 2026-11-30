@@ -20,7 +20,7 @@ class Storage:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            paths = sorted(Path(__file__).with_name("migrations").glob("*.sql"))
+            paths = sorted(Path(__file__).with_name("migrations").glob("[0-9]*_*.sql"))
             if version > len(paths):
                 raise ValueError("database schema is newer than this application")
             for expected, path in enumerate(paths, start=1):
@@ -38,6 +38,23 @@ class Storage:
                 if statement.strip():
                     raise ValueError("migration ends with an incomplete statement")
                 db.execute(f"PRAGMA user_version={migration}")
+            # Event evolution is deliberately kept in side tables. The base SQLite
+            # schema and user_version remain readable by the previous application
+            # version, so a code rollback does not require restoring message data.
+            sidecar = Path(__file__).with_name("migrations") / "event_state.sql"
+            statement = ""
+            for line in sidecar.read_text().splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    db.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise ValueError("event state schema ends with an incomplete statement")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(outbox_event_state)")}
+            if "unacked_recoveries" not in columns:
+                db.execute(
+                    "ALTER TABLE outbox_event_state ADD COLUMN unacked_recoveries INTEGER NOT NULL DEFAULT 0 CHECK (unacked_recoveries BETWEEN 0 AND 1)"
+                )
             db.commit()
 
     @contextmanager

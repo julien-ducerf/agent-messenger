@@ -24,8 +24,43 @@ permissions and make them readable only through the service manager's credential
 mechanism. Run the backend on loopback and terminate HTTPS at a maintained reverse
 proxy. Do not copy a production configuration from another installation.
 
+Use MCP Auth Proxy 2.10.3 or later. In proxy mode, Messenger obtains RS256
+verification keys from `http://127.0.0.1:<proxy_introspection_port>/.well-known/jwks.json`.
+It caches the key set for 300 seconds and limits refresh attempts to one every
+30 seconds. RSA key rotation requires no manual PEM synchronization. Before
+diagnosing an OAuth 401, verify the published `kid`, then check introspection,
+channel credentials, and the approved client/subject mapping.
+
 The application initializes its SQLite schema at startup. Use the included
 scheduled maintenance unit for pruning; do not create an empty database by hand.
+
+## Upgrade and rollback from a release before `inbox.available`
+
+The V2 event tables and indexes are additive. Keep the existing SQLite database;
+do not initialize a replacement database or reset mailbox cursors. Before upgrading,
+stop the service and make a coherent SQLite backup. Install the new package, then
+start it once so the application can add the event metadata. Check service readiness,
+the SQLite integrity result, and that each mailbox has at most one active event
+subscription before changing any client subscription.
+
+To move a mailbox from `message.created` to `inbox.available`, first ensure its
+client can use `ack_messages`, then create the new subscription. Messenger switches
+the event type atomically, preserves the acknowledged position, and stops pending
+deliveries from the old type. Do not configure both types concurrently for one
+mailbox. Existing clients that stay on `message.created` continue to work unchanged.
+
+Before rolling back to a binary that predates `inbox.available`, stop the new service
+and run the new release's quiesce command with the same configuration:
+
+```sh
+AGENT_MESSENGER_CONFIG=/etc/agent-messenger/config.toml \
+  .venv/bin/python -m agent_messenger.maintenance prepare-legacy-rollback
+```
+
+The command disables `inbox.available` subscriptions and marks their pending wakes
+for attention without deleting messages or acknowledged positions. Restore the
+previous code and restart it. Keep the SQLite backup until the old release is
+confirmed healthy; never restore an older database over newer acknowledged work.
 
 Before an Internet-facing deployment, verify OAuth discovery, unauthenticated
 MCP denial, protected console routes, agent-to-mailbox ACLs, webhook

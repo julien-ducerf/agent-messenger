@@ -22,18 +22,40 @@ STATUS = {
 }
 DELIVERIES = """
     SELECT e.id AS event_seq, e.message_id, m.thread_id, e.created_at, e.expires_at, a.address,
-           a.display_name, o.id AS job_id, o.attempts, o.http_status, o.accepted_at, o.last_attempt_at,
-           o.error_code, f.fetched_at,
+           a.display_name,
+           coalesce(o.id,(SELECT x.id FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                          WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                            AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1)) AS job_id,
+           coalesce(o.attempts,(SELECT x.attempts FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                                WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                                  AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1)) AS attempts,
+           coalesce(o.http_status,(SELECT x.http_status FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                                   WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                                     AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1)) AS http_status,
+           coalesce(o.accepted_at,(SELECT x.accepted_at FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                                   WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                                     AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1)) AS accepted_at,
+           coalesce(o.last_attempt_at,(SELECT x.last_attempt_at FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                                       WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                                         AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1)) AS last_attempt_at,
+           coalesce(o.error_code,(SELECT x.error_code FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                                  WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                                    AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1)) AS error_code,
+           f.fetched_at,
            CASE WHEN e.id<=coalesce(pos.handled_through,0) THEN 'handled'
                 WHEN f.fetched_at IS NOT NULL THEN 'fetched'
                 WHEN a.active=0 OR p.active=0 OR p.id IS NULL THEN 'attention'
-                WHEN o.kind='mcp_event' AND NOT EXISTS (
+                WHEN a.mode='mcp_event' AND NOT EXISTS (
                     SELECT 1 FROM event_subscriptions s
-                    WHERE s.id=o.destination_id AND s.active=1 AND s.expires_at>:now
+                    WHERE s.agent_id=a.id AND s.principal_id=p.id AND s.active=1 AND s.expires_at>:now
                 ) THEN 'attention'
-                ELSE coalesce(o.state,'attention') END AS status
+                ELSE coalesce(o.state,(SELECT x.state FROM outbox x JOIN outbox_event_state xs ON xs.outbox_id=x.id
+                                       WHERE x.recipient_agent_id=e.recipient_agent_id AND x.kind='mcp_event'
+                                         AND xs.event_name='inbox.available' ORDER BY x.id DESC LIMIT 1),
+                              'attention') END AS status
     FROM inbox_events e JOIN messages m ON m.id=e.message_id JOIN agents a ON a.id=e.recipient_agent_id
-    LEFT JOIN outbox o ON o.event_id=e.id
+    LEFT JOIN outbox o ON o.event_id=e.id AND (o.kind='webhook' OR (o.destination_id<>a.id AND
+        coalesce((SELECT event_name FROM outbox_event_state WHERE outbox_id=o.id),'message.created')='message.created'))
     LEFT JOIN principals p ON p.agent_id=a.id
     LEFT JOIN inbox_positions pos ON pos.principal_id=p.id
     LEFT JOIN inbox_fetches f ON f.event_id=e.id AND f.principal_id=p.id
@@ -122,7 +144,8 @@ class Admin:
             SELECT (SELECT count(*) FROM messages WHERE expires_at>:now) AS active_messages,
                    count(DISTINCT CASE WHEN status<>'handled' THEN event_seq END) AS unhandled,
                    count(DISTINCT CASE WHEN status<>'handled' AND expires_at<=:risk THEN event_seq END) AS expiring,
-                   count(CASE WHEN status='attention' OR error_code IS NOT NULL THEN 1 END) AS delivery_errors,
+                   count(DISTINCT CASE WHEN status='attention' OR error_code IS NOT NULL
+                       THEN coalesce(job_id,event_seq) END) AS delivery_errors,
                    min(CASE WHEN status<>'handled' THEN expires_at END) AS next_expiry
             FROM deliveries
         """,
@@ -154,6 +177,7 @@ class Admin:
             LEFT JOIN inbox_positions pos ON pos.principal_id=p.id
             LEFT JOIN inbox_events e ON e.recipient_agent_id=a.id AND e.expires_at>:now
             LEFT JOIN outbox o ON o.event_id=e.id LEFT JOIN inbox_fetches f ON f.event_id=e.id AND f.principal_id=p.id
+            WHERE a.active=1
             GROUP BY a.id ORDER BY a.display_name
         """,
             {"now": now},
@@ -415,7 +439,7 @@ class Admin:
                 else badge("unknown")
             )
             mode = (
-                "Notifications MCP"
+                "Notifications Assistant A"
                 if agent["mode"] == "mcp_event"
                 else "Notifications automatiques"
             )
@@ -453,13 +477,10 @@ class Admin:
             else ""
         )
         conversation_items = "".join(items) or '<li class="empty-state">Aucune conversation active.</li>'
-        configured_agents = " · ".join(
-            e(agent["display_name"]) for agent in agents
-        )
         return self.page(
             "Conversations",
-            f"""<div class="page-intro"><p class="eyebrow">Messagerie entre assistants IA</p>
-<h1>Conversations</h1><p class="intro-copy">Échanges récents entre {configured_agents}.</p></div>
+            f"""<div class="page-intro"><p class="eyebrow">Messagerie privée · raccordements actifs</p>
+<h1>Conversations</h1><p class="intro-copy">Échanges récents entre les identités raccordées.</p></div>
 <section class="agent-section" aria-labelledby="agents-title"><div class="section-heading">
 <h2 id="agents-title">Raccordements</h2><span class="meta">Configuration et dernières notifications connues</span></div>
 <div class="agents">{"".join(cards)}</div></section><div class="columns">

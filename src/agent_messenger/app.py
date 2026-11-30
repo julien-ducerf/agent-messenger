@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager, suppress
 
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -16,6 +18,7 @@ from .domain import Messenger
 from .events import Events
 from .maintenance import prune
 from .mcp_api import create_mcp
+from . import observability
 from .storage import Storage
 from .webhooks import post_callback
 
@@ -32,6 +35,11 @@ class Boundary:
             await self.app(scope, receive, send)
             return
         path = scope["path"]
+        audit_request = path == "/mcp"
+        started_ns = time.perf_counter_ns()
+        correlation_id = observability.new_id() if audit_request else None
+        if audit_request:
+            scope.setdefault("state", {})["agent_messenger_correlation_id"] = correlation_id
         response = None
         if not loopback(scope):
             response = JSONResponse({"code": "forbidden"}, status_code=403)
@@ -53,8 +61,12 @@ class Boundary:
                     },
                 )
 
+        http_status = None
+
         async def protected_send(message):
+            nonlocal http_status
             if message["type"] == "http.response.start":
+                http_status = message["status"]
                 message["headers"] = [
                     (key, value)
                     for key, value in message.get("headers", [])
@@ -72,9 +84,45 @@ class Boundary:
                 ]
             await send(message)
 
-        await (response if response is not None else self.app)(
-            scope, receive, protected_send
-        )
+        try:
+            await (response if response is not None else self.app)(
+                scope, receive, protected_send
+            )
+        except BaseException:
+            if audit_request:
+                observability.emit(
+                    {
+                        "record": "http",
+                        "correlation_id": correlation_id,
+                        "principal": scope.get("state", {}).get("agent_messenger_principal"),
+                        "client_id": scope.get("state", {}).get("agent_messenger_client_id"),
+                        "user_agent": observability.safe_user_agent(
+                            Headers(scope=scope).get("user-agent")
+                        ),
+                        "http_method": scope["method"],
+                        "route": "/mcp",
+                        "http_status": http_status or 500,
+                        "duration_ms": observability.elapsed_ms(started_ns),
+                    }
+                )
+            raise
+        else:
+            if audit_request:
+                observability.emit(
+                    {
+                        "record": "http",
+                        "correlation_id": correlation_id,
+                        "principal": scope.get("state", {}).get("agent_messenger_principal"),
+                        "client_id": scope.get("state", {}).get("agent_messenger_client_id"),
+                        "user_agent": observability.safe_user_agent(
+                            Headers(scope=scope).get("user-agent")
+                        ),
+                        "http_method": scope["method"],
+                        "route": "/mcp",
+                        "http_status": http_status or 500,
+                        "duration_ms": observability.elapsed_ms(started_ns),
+                    }
+                )
 
 
 def sweep(mailbox):
@@ -112,13 +160,20 @@ async def maintain(mailbox, changed):
 def build_app(config, transport=post_callback, background=True):
     # The SDK's diagnostic logging can contain rejected JSON/Pydantic inputs.
     logging.getLogger("mcp").setLevel(logging.CRITICAL + 1)
+    observability.configure()
     storage = Storage(config.database)
-    mailbox = Messenger(
-        storage,
-        config.cursor_key,
-        config.resource_uri,
-        message_retention_days=config.message_retention_days,
-    )
+    retention_days = getattr(config, "message_retention_days", None)
+    if retention_days is None:
+        # Keep compatibility with installations using the original 7-day
+        # Messenger constructor and config model.
+        mailbox = Messenger(storage, config.cursor_key, config.resource_uri)
+    else:
+        mailbox = Messenger(
+            storage,
+            config.cursor_key,
+            config.resource_uri,
+            message_retention_days=retention_days,
+        )
     dispatcher = Dispatcher(mailbox, config.destinations, config.cipher, transport)
     events = Events(dispatcher)
     sdk = create_mcp(config, mailbox, dispatcher, events)

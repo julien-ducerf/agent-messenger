@@ -98,6 +98,7 @@ def test_real_sdk_legacy_client(client, config):
                         "get_account",
                         "send",
                         "check_messages",
+                        "ack_messages",
                         "read_thread",
                         "set_satisfied",
                         "get_reception",

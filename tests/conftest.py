@@ -12,6 +12,16 @@ from agent_messenger.domain import Messenger
 from agent_messenger.storage import Storage
 
 TOKENS = {agent: (agent + "0" * 32) for agent in ("agent_b", "agent_c", "agent_a")}
+ADDRESSES = {
+    "agent_a": "assistant-a@example.test",
+    "agent_b": "assistant-b@example.test",
+    "agent_c": "assistant-c@example.test",
+}
+LABELS = {
+    "agent_a": "Assistant A",
+    "agent_b": "Assistant B",
+    "agent_c": "Assistant C",
+}
 ADMIN = "test-admin-password" + "0" * 32
 
 
@@ -20,15 +30,15 @@ def config(tmp_path: Path):
     agents = tuple(
         Agent(
             agent,
-            f"assistant-{agent[-1]}@example.test",
-            f"Assistant {agent[-1].upper()}",
+            ADDRESSES[agent],
+            LABELS[agent],
             "mcp_event" if agent == "agent_a" else "webhook",
             agent,
         )
         for agent in TOKENS
     )
     destinations = {
-        name: Destination(f"https://{name}.example/wake", KEY)
+        name: Destination(f"https://assistant-{name[-1]}.example/wake", KEY)
         for name in ("agent_b", "agent_c")
     }
     return Config(
@@ -90,7 +100,7 @@ def mailbox(tmp_path):
                 "INSERT INTO agents VALUES (?,?,?,1,?)",
                 (
                     agent,
-                    f"assistant-{agent[-1]}@example.test",
+                    ADDRESSES[agent],
                     agent,
                     "mcp_event" if agent == "agent_a" else "webhook",
                 ),

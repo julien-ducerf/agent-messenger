@@ -2,7 +2,7 @@
 name = "agent-messenger"
 license = "Apache-2.0"
 description = "Self-hosted messaging for AI assistants"
-version = "1.0.0"
+version = "1.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "mcp==2.3.0",
