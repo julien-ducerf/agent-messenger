@@ -181,11 +181,14 @@ def content(response):
 
 def test_same_oauth_subject_with_three_distinct_client_ids(oauth):
     client, token, _, _ = oauth
+    addresses = {
+        "agent_a": "assistant-a@example.test",
+        "agent_b": "assistant-b@example.test",
+        "agent_c": "assistant-c@example.test",
+    }
     for agent in ("agent_a", "agent_b", "agent_c"):
         result = content(call(client, token(agent), headers=[("X-Agent-Id", "other")]))
-        assert (
-            result["addresses"][0]["address"] == f"assistant-{agent[-1]}@example.test"
-        )
+        assert result["addresses"][0]["address"] == addresses[agent]
     other = {"as_address": "assistant-c@example.test"}
     assert (
         content(call(client, token("agent_b"), name="check_messages", arguments=other))[

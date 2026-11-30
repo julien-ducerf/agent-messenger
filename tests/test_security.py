@@ -120,14 +120,16 @@ def test_rates_are_per_principal(config, rpc):
 
 
 def test_ac28_sensitive_content_absent_from_logs_wake_and_backup_scope(
-    client, rpc, receiver, caplog
+    client, rpc, receiver, monkeypatch
 ):
-    import logging
     from pathlib import Path
+    import json
+    from agent_messenger import observability
 
     from test_events import run_once, subscription
 
-    caplog.set_level(logging.INFO)
+    log_records = []
+    monkeypatch.setattr(observability, "emit", log_records.append)
     params = subscription()
     assert rpc(client, "agent_a", "events/subscribe", params)["result"]["id"]
     secret = params["delivery"]["secret"]
@@ -145,8 +147,10 @@ def test_ac28_sensitive_content_absent_from_logs_wake_and_backup_scope(
         "result"
     ]["structuredContent"]
     assert run_once(client)
-    assert "delivery agent=agent_a" in caplog.text
-    assert not any(value in caplog.text for value in (text, subject, secret, callback))
+    logs = json.dumps(log_records)
+    assert any(record.get("record") == "delivery" for record in log_records)
+    assert any(record.get("agent") == "agent_a" for record in log_records)
+    assert not any(value in logs for value in (text, subject, secret, callback))
     assert not any(
         value in str(receiver.calls) for value in (text, subject, secret, callback)
     )

@@ -131,14 +131,30 @@ def test_ac22_ac23_readonly_admin_escape_and_auth(client):
     )
 
 
+def test_admin_lists_only_active_agents_with_generic_copy_and_responsive_grid(client):
+    mailbox = client.app.state.mailbox
+    with mailbox.storage.transaction() as db:
+        db.execute("UPDATE agents SET active=0 WHERE id='agent_c'")
+        db.execute("UPDATE principals SET active=0 WHERE id='agent_c'")
+
+    page = client.get("/admin/", auth=AUTH).text
+    stylesheet = client.get("/admin/style.css", auth=AUTH).text
+
+    assert "raccordements actifs" in page
+    assert "identités raccordées" in page
+    assert "Assistant C" not in page
+    assert "trois assistants" not in page
+    assert "Assistant B" in page
+    assert "Assistant A" in page
+    assert "grid-template-columns: repeat(auto-fit" in stylesheet
+
+
 def test_admin_status_labels_reflect_config_read_and_ack(client):
     mailbox = client.app.state.mailbox
     deposit(mailbox, text="status-display-check")
 
     page = client.get("/admin/", auth=AUTH).text
-    assert "Messagerie entre assistants IA" in page
-    assert "Messagerie privée · trois assistants" not in page
-    assert "Notifications MCP" in page
+    assert "Notifications Assistant A" in page
     assert "Notifications automatiques" in page
     assert "Configuration" in page and "Fonctionnement" in page
     assert "Notifications activées" in page

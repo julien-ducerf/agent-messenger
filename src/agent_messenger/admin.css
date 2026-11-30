@@ -36,7 +36,7 @@ h3 { font-size: .9rem; }
 .intro-copy { margin: 0; color: var(--muted); }
 .agent-section { margin-bottom: 2rem; }
 .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: .8rem; }
-.agents { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; }
+.agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: .8rem; }
 .agent-card, aside, .threads li { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: .9rem; }
 .agent-card { padding: 1rem 1.1rem .8rem; }
 .agent-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; }

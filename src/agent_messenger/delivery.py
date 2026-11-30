@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -8,9 +9,11 @@ from cryptography.fernet import InvalidToken
 
 from .domain import identifier, iso
 from .webhooks import CallbackError, post_callback, signed
+from . import observability
 
 LOG = logging.getLogger("agent_messenger.delivery")
 TRANSIENT = {"timeout", "connection_failed"}
+MAX_DELIVERY_ATTEMPTS = 8
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,14 @@ class Destination:
 
 def notify_payload(job, resource_uri):
     if job["kind"] == "mcp_event":
+        if job.get("event_name") == "inbox.available":
+            return {
+                "eventId": job["notification_id"],
+                "name": "inbox.available",
+                "timestamp": iso(job["created_at"]),
+                "data": {"address": job["address"], "cursor": job.get("event_cursor")},
+                "cursor": job.get("event_cursor"),
+            }
         return {
             "eventId": job["notification_id"],
             "name": "message.created",
@@ -89,12 +100,18 @@ class Dispatcher:
         self.available(db, now)
         job = db.execute(
             """
-            SELECT o.*,e.created_at,e.expires_at,m.thread_id,m.seq,a.address
+            SELECT o.*,coalesce(os.event_name,'message.created') AS event_name,
+                   os.event_cursor,e.created_at,e.expires_at,m.id AS message_id,
+                   m.thread_id,m.seq,a.address
             FROM outbox o JOIN inbox_events e ON e.id=o.event_id JOIN agents a ON a.id=o.recipient_agent_id
+            LEFT JOIN outbox_event_state os ON os.outbox_id=o.id
             JOIN messages m ON m.id=e.message_id
             LEFT JOIN principals p ON p.agent_id=a.id AND p.active=1
             LEFT JOIN inbox_positions pos ON pos.principal_id=p.id
-            WHERE a.id=? AND a.active=1 AND p.id IS NOT NULL AND o.state IN ('queued','retrying','wake_accepted')
+            WHERE a.id=? AND a.active=1 AND p.id IS NOT NULL AND
+              (o.state IN ('queued','retrying') OR
+               (o.state='wake_accepted' AND os.event_name='inbox.available'
+                AND os.unacked_recoveries=0))
               AND o.due_at<=? AND e.expires_at>? AND e.id>coalesce(pos.handled_through,0)
               AND (o.kind='mcp_event' OR o.attempts>0 AND o.state='retrying' OR NOT EXISTS (
                    SELECT 1 FROM outbox recent WHERE recent.recipient_agent_id=a.id AND recent.last_attempt_at>?))
@@ -105,19 +122,25 @@ class Dispatcher:
         if job is None:
             return None
         job = dict(job)
-        previous = job["state"]
-        notification = job["notification_id"]
-        if previous == "wake_accepted":
-            notification = identifier("wake_" if job["kind"] == "webhook" else "evt_")
+        if job["state"] == "wake_accepted":
+            if job["attempts"] >= MAX_DELIVERY_ATTEMPTS:
+                db.execute(
+                    "UPDATE outbox SET state='attention',error_code='retry_limit' WHERE id=?",
+                    (job["id"],),
+                )
+                return None
+            notification = identifier("evt_")
             db.execute(
-                """
-                UPDATE outbox SET state='queued',notification_id=?,notification_time=NULL,attempts=0,due_at=?
-                WHERE notification_id=? AND state='wake_accepted'
-            """,
-                (notification, now, job["notification_id"]),
+                "UPDATE outbox SET state='queued',notification_id=?,http_status=NULL,error_code=NULL WHERE id=?",
+                (notification, job["id"]),
             )
-            job["attempts"] = 0
-            job["notification_time"] = None
+            db.execute(
+                "UPDATE outbox_event_state SET unacked_recoveries=1 WHERE outbox_id=?",
+                (job["id"],),
+            )
+            job["state"] = "queued"
+            job["notification_id"] = notification
+        notification = job["notification_id"]
         if job["kind"] == "webhook" and job["attempts"] == 0:
             db.execute(
                 """
@@ -167,15 +190,22 @@ class Dispatcher:
         now = self.mailbox.clock()
         accepted = status is not None and 200 <= status < 300
         if accepted:
-            state, due = "wake_accepted", now + self.recovery_ms
+            # 2xx acknowledges transport receipt. inbox.available permits only
+            # one delayed recovery when no durable inbox acknowledgement follows.
+            state = "wake_accepted"
+            due = now + self.recovery_ms if job.get("event_name") == "inbox.available" else now
         elif (
             error in TRANSIENT
             or status in (408, 425, 429)
             or status is not None
             and 500 <= status <= 599
         ):
-            base = min(300_000, 1000 * 2 ** min(job["attempts"] - 1, 9))
-            state, due = "retrying", now + int(base * random.uniform(0.8, 1.2))
+            if job["attempts"] >= MAX_DELIVERY_ATTEMPTS:
+                state, due = "attention", now
+                error = "retry_limit"
+            else:
+                base = min(300_000, 1000 * 2 ** min(job["attempts"] - 1, 9))
+                state, due = "retrying", now + int(base * random.uniform(0.8, 1.2))
         else:
             state, due = "attention", now
         if not accepted and error is None:
@@ -194,15 +224,23 @@ class Dispatcher:
                     "UPDATE event_subscriptions SET active=0 WHERE id=?",
                     (job["destination_id"],),
                 )
-        LOG.info(
-            "delivery agent=%s id=%s state=%s status=%s attempt=%s error=%s took_ms=%s",
-            job["recipient_agent_id"],
-            job["notification_id"],
-            state,
-            status,
-            job["attempts"],
-            error,
-            max(0, now - job["started_at"]),
+        observability.emit(
+            {
+                "record": "delivery",
+                "agent": job["recipient_agent_id"],
+                "notification_id": observability.safe_id(job["notification_id"]),
+                "delivery_kind": job["kind"],
+                "event_name": job.get("event_name") if job["kind"] == "mcp_event" else None,
+                "inbox_event_seq": job["event_id"],
+                "message_id": observability.safe_id(job["message_id"]),
+                "thread_id": observability.safe_id(job["thread_id"]),
+                "message_seq": job["seq"],
+                "attempt": job["attempts"],
+                "delivery_state": state,
+                "http_status": status,
+                "error_code": observability.safe_code(error),
+                "duration_ms": observability.elapsed_ms(job["started_monotonic_ns"]),
+            }
         )
 
     def prepare(self, agent):
@@ -212,6 +250,7 @@ class Dispatcher:
             if job is None:
                 return None, None
             job["started_at"] = now
+            job["started_monotonic_ns"] = time.perf_counter_ns()
             try:
                 return job, self.target(db, job)
             except InvalidToken:
@@ -258,7 +297,10 @@ class Dispatcher:
                 for row in db.execute(
                     """
                 SELECT DISTINCT o.recipient_agent_id FROM outbox o JOIN inbox_events e ON e.id=o.event_id
-                WHERE o.state IN ('queued','retrying','wake_accepted') AND o.due_at<=? AND e.expires_at>?
+                WHERE (o.state IN ('queued','retrying') OR (o.state='wake_accepted'
+                    AND EXISTS (SELECT 1 FROM outbox_event_state s WHERE s.outbox_id=o.id
+                                AND s.event_name='inbox.available' AND s.unacked_recoveries=0)))
+                  AND o.due_at<=? AND e.expires_at>?
             """,
                     (self.mailbox.clock(), self.mailbox.clock()),
                 )
@@ -278,7 +320,10 @@ class Dispatcher:
                 FROM outbox o JOIN inbox_events e ON e.id=o.event_id JOIN agents a ON a.id=o.recipient_agent_id
                 LEFT JOIN principals p ON p.agent_id=a.id AND p.active=1
                 LEFT JOIN inbox_positions pos ON p.id=pos.principal_id
-                WHERE o.state IN ('queued','retrying','wake_accepted') AND a.active=1 AND p.id IS NOT NULL
+                WHERE (o.state IN ('queued','retrying') OR (o.state='wake_accepted'
+                    AND EXISTS (SELECT 1 FROM outbox_event_state s WHERE s.outbox_id=o.id
+                                AND s.event_name='inbox.available' AND s.unacked_recoveries=0)))
+                  AND a.active=1 AND p.id IS NOT NULL
                   AND e.id>coalesce(pos.handled_through,0) AND e.expires_at>?
             """,
                 (self.throttle_ms, now),

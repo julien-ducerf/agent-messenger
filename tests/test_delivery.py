@@ -42,7 +42,7 @@ class Receiver:
 def dispatcher(mailbox, receiver, **options):
     return Dispatcher(
         mailbox,
-        {"agent_c": Destination("https://agent_c.example/wake", KEY)},
+        {"agent_c": Destination("https://assistant-c.example/wake", KEY)},
         Fernet(Fernet.generate_key()),
         receiver,
         **options,
@@ -73,7 +73,7 @@ def test_ac08_ac09_ac18_restart_and_retry(mailbox):
     assert new_payload["scope"] == {"kind": "addresses", "addresses": [agent_c]}
 
 
-def test_ac10_ac11_coalescence_recovery_and_ack(mailbox):
+def test_webhook_2xx_is_not_periodically_relaunched(mailbox):
     now = [2_000_000]
     mailbox.clock = lambda: now[0]
     send(mailbox)
@@ -86,15 +86,15 @@ def test_ac10_ac11_coalescence_recovery_and_ack(mailbox):
     assert mailbox.get_reception("agent_c", agent_c)["last_wake_accepted"]
     assert mailbox.get_reception("agent_c", agent_c)["handled_through_event_seq"] == 0
     now[0] = due(mailbox)
-    assert asyncio.run(delivery.run_once())
-    assert len(receiver.accepted) == 2
+    assert not asyncio.run(delivery.run_once())
+    assert len(receiver.accepted) == 1
     snapshot = mailbox.check_messages("agent_c", agent_c)
     feed = mailbox.check_messages("agent_c", agent_c, snapshot["next_cursor"])
     assert len(feed["events"]) == 2
     mailbox.check_messages("agent_c", agent_c, feed["next_cursor"])
     now[0] = due(mailbox)
     assert not asyncio.run(delivery.run_once())
-    assert len(receiver.calls) == 2
+    assert len(receiver.calls) == 1
 
 
 def test_agent_b_bearer_gate_and_signature(mailbox):
@@ -108,7 +108,7 @@ def test_agent_b_bearer_gate_and_signature(mailbox):
     receiver = agent_bReceiver()
     delivery = Dispatcher(
         mailbox,
-        {"agent_b": Destination("https://agent_b.example/wake", KEY, "simulated-agent_b")},
+        {"agent_b": Destination("https://assistant-b.example/wake", KEY, "simulated-agent_b")},
         Fernet(Fernet.generate_key()),
         receiver,
     )

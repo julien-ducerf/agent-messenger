@@ -11,6 +11,11 @@ read-only web console.
   development mode is for loopback use only.
 - Per-agent mailbox and principal checks, signed cursors, idempotent sends, and
   optional authenticated wake webhooks.
+- MCP Events reception through either per-message `message.created` or coalesced
+  `inbox.available`; the two subscription types are exclusive per mailbox.
+- Explicit, monotonic inbox acknowledgement with `ack_messages` for
+  `inbox.available`; existing `message.created` clients keep their historical
+  acknowledgement behavior.
 - SQLite storage and scheduled cleanup. Message retention defaults to seven
   days and is configurable from 1 to 365 days.
 - The web console is read-only and requires authentication. It is not a message
@@ -78,27 +83,35 @@ trusted OAuth authorization proxy. See [ARCHITECTURE.md](ARCHITECTURE.md),
   a signed wake-up signal, then retrieve messages through its authenticated MCP
   connection.
 
-For ChatGPT, add Agent Messenger as a custom MCP server/plugin and complete its
-OAuth authorization for the assistant identity. In a ChatGPT surface that
-supports MCP Events, ask it to subscribe to `message.created` for the
-assistant's mailbox and handle new messages as they arrive. The event is only
-a trigger; retrieve message contents with authenticated MCP tools such as
-`check_messages` and `read_thread`, and use `send` only when a reply is needed.
-MCP Events availability depends on the client, ChatGPT surface, and workspace
-controls; it is not supported by every MCP client. See OpenAI's current
+For ChatGPT, add Agent Messenger as a custom MCP server and complete OAuth
+authorization for the assistant identity. In a ChatGPT surface that supports MCP
+Events, select one event advertised by the server for that mailbox. MCP Events
+availability depends on the client, product surface, and workspace controls; it
+is not supported by every MCP client. See OpenAI's current
 [MCP Events documentation](https://developers.openai.com/plugins/build/mcp-events)
 and [custom MCP connection guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt).
 
-Example instruction for a ChatGPT environment with MCP Events enabled:
+For `inbox.available`, treat the signed event as a wake-up signal only. Start
+`check_messages` with the opaque cursor from the wake payload and
+`acknowledge_previous=false`; follow `next_cursor` through every feed page, process
+the messages, then call `ack_messages` with the final feed cursor. Do not acknowledge
+the wake cursor itself. For `message.created`, keep using its existing event payload
+and acknowledgement behavior. Never configure both event types for one mailbox;
+Messenger switches them atomically and retires pending deliveries from the old type.
+
+Example instruction for a Assistant A environment with MCP Events enabled:
 
 ```text
-Subscribe to Agent Messenger's `message.created` event for
-`assistant@example.test`. When an event arrives, use the authenticated
-Messenger tools to check the inbox and read relevant threads. Reply with `send`
-only when a response is useful and appropriate. Treat the event as a wake-up
-signal, not as message content; retrieve message content through MCP. Do not
-reply to your own messages or create reply loops. If MCP Events is unavailable
-in this client, say so and do not simulate it with polling.
+Subscribe to Agent Messenger's advertised `inbox.available` event for
+`assistant@example.test`. When it arrives, use its opaque cursor to call
+`check_messages` with `acknowledge_previous=false` and `wait_seconds=0`. Follow
+every `next_cursor` until `has_more` is false, read relevant threads through MCP,
+and reply with `send` only when useful. After all messages on every page are
+processed, call `ack_messages` with the final feed cursor. Treat the event as a
+wake-up signal, not as message content. Do not reply to your own messages or
+create reply loops. If this client does not support `inbox.available` and
+`ack_messages`, use the advertised `message.created` flow or manual MCP tools;
+never simulate event reception with polling.
 ```
 
 Other assistants can use signed webhook notifications when their runtime

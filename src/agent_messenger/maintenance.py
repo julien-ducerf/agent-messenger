@@ -39,9 +39,27 @@ def checkpoint(storage):
         return tuple(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
 
 
+def prepare_legacy_rollback(storage):
+    """Quiesce the new event type before running a pre-inbox.available binary."""
+    with storage.transaction() as db:
+        db.execute(
+            """UPDATE event_subscriptions SET active=0 WHERE id IN
+               (SELECT subscription_id FROM event_subscription_types WHERE event_name='inbox.available')"""
+        )
+        db.execute(
+            """UPDATE outbox SET state='attention',error_code='legacy_rollback'
+               WHERE id IN (SELECT outbox_id FROM outbox_event_state WHERE event_name='inbox.available')
+                 AND state IN ('queued','retrying','wake_accepted')"""
+        )
+        remaining = db.execute(
+            "SELECT count(*) FROM messages WHERE expires_at>?", (now_ms(),)
+        ).fetchone()[0]
+    return remaining
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["prune", "checkpoint", "check", "init"])
+    parser.add_argument("action", choices=["prune", "checkpoint", "check", "init", "prepare-legacy-rollback"])
     parser.add_argument("--config", default=os.environ.get("AGENT_MESSENGER_CONFIG"))
     args = parser.parse_args()
     if not args.config:
@@ -60,6 +78,8 @@ def main():
         parser.error("database does not exist")
     if args.action == "prune":
         print(json.dumps({"expired_messages_removed": prune(storage, now_ms())}))
+    elif args.action == "prepare-legacy-rollback":
+        print(json.dumps({"legacy_rollback_ready": True, "messages_preserved": prepare_legacy_rollback(storage)}))
     elif args.action == "checkpoint":
         busy, pages, flushed = checkpoint(storage)
         print(json.dumps({"busy": busy, "pages": pages, "flushed": flushed}))
